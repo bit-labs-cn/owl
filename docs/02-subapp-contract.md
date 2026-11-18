@@ -120,7 +120,7 @@ func (i *SubAppAdmin) RegisterCommands() []*cobra.Command {
 }
 
 func (i *SubAppAdmin) Bootstrap() {
-    // Seeder、listener.Init(i.app) 等
+    // Seeder、subscribe.Init(i.app) 等
 }
 
 func (i *SubAppAdmin) RegisterMigrate() []any { return nil }

@@ -3,7 +3,7 @@
 # user 完整链路示例模板（owl-admin）
 
 按 `owl-admin` 里的 `user` 模块真实链路组织模板。  
-目标是让你在新增后台模块时，能直接照着 `user` 这条链路落地：`app -> route -> model -> repository -> service -> handle -> event/listener -> migrate`。
+目标是让你在新增后台模块时，能直接照着 `user` 这条链路落地：`app -> route -> model -> repository -> service -> handle -> event/subscribe -> migrate`。
 
 ## 适用场景
 
@@ -31,8 +31,11 @@ owl-admin/
     │       └── user_handle.go
     ├── event/
     │   └── assign_role_to_user.go
-    ├── listener/
-    │   └── listener.go
+    ├── subscribe/
+    │   ├── subscribe.go
+    │   ├── assign_role_to_user.go
+    │   ├── assign_menu_to_role.go
+    │   └── user_login_success.go
     └── database/
         └── auto_migrate_gen.go
 ```
@@ -66,7 +69,7 @@ func (i *SubAppAdmin) Binds() []any {
 }
 
 func (i *SubAppAdmin) Bootstrap() {
-	listener.Init(i.app)
+	subscribe.Init(i.app)
 }
 
 func (i *SubAppAdmin) RegisterMigrate() []any { return database.Models() }
@@ -253,7 +256,7 @@ type UserService struct {
 	roleSvc   *RoleService
 	enforcer  casbin.IEnforcer
 	userRepo  repository.UserRepositoryInterface
-	eventBus  EventBus.Bus
+	eventBus  contractEvent.EventBus
 	configure *conf.Configure
 	locker    redis.LockerFactory
 	validate  *validatorv10.Validate
@@ -434,29 +437,28 @@ func (i *UserHandle) Retrieve(ctx *gin.Context) {
 
 `user` 当前示例里 `Detail()` 还是空实现，因此本文重点展示可直接复用的 Create / Delete / Update / Retrieve 四条主链路。
 
-## `app/event/assign_role_to_user.go` + `app/listener/listener.go`
+## `app/event/assign_role_to_user.go` + `app/subscribe/assign_role_to_user.go`
 
-即使你的业务子系统不自己实现权限中间件，`user` 这段事件链路依然值得参考：它展示了“service 发布事件，listener 做后置同步”的写法。  
-在 `admin` 本体里，这个事件用于把“用户-角色关系”同步到 casbin grouping policy：
+即使你的业务子系统不自己实现权限中间件，`user` 这段事件链路依然值得参考：它展示了「service 发布事件，subscribe 包做后置同步」的写法。
+在 `admin` 本体里，这个事件用于把「用户-角色关系」同步到 casbin grouping policy：
 
 ```go
 const (
-	AssignRoleToUser = "assign_role_to_user"
+	AssignRoleToUser = "admin.user.role_assigned"
 )
 ```
 
 ```go
-bus.Subscribe(event.AssignRoleToUser, func(req *service.AssignRoleToUser) {
+bus.Subscribe(event.AssignRoleToUser, contractEvent.AsHandler(func(ctx context.Context, req *service.AssignRoleToUser) error {
 	userID := cast.ToString(req.UserID)
-	var rules [][]string
+	rules := make([][]string, 0, len(req.RoleIDs))
 	for _, roleID := range req.RoleIDs {
 		rules = append(rules, []string{userID, roleID})
 	}
-	_, err := enforcer.RemoveFilteredGroupingPolicy(0, userID)
-	log.Error(err)
-	_, err = enforcer.AddGroupingPolicies(rules)
-	log.Error(err)
-})
+	_, _ = enforcer.RemoveFilteredGroupingPolicy(0, userID)
+	_, err := enforcer.AddGroupingPolicies(rules)
+	return err
+}))
 ```
 
 ## `app/database/auto_migrate_gen.go`（迁移）

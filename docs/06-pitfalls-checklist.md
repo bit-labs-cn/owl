@@ -19,6 +19,9 @@
 5. **环境变量覆盖规则**  
    见 `provider/conf/ENV_VARIABLES.md`，键名与前缀需正确，否则配置可能未按预期覆盖。
 
+6. **部署时手改 `Conf()` 管理的配置文件会被覆盖**  
+   模板（`Conf()` 返回的 embed yaml）是权威：启动时会补键、刷新注释、删除模板里已移除的键。要长期保留的键必须写进 `Conf()` 模板；被删项的旧值在 `conf/.config-backup/`，删了什么见 `conf/CONFIG_MIGRATION.md`（无删除时不会生成该文件）。
+
 ## 路由与权限
 
 6. **权限依据运行时路由表**  
@@ -43,6 +46,7 @@
 - [ ] 新 model 已加入 `database.Models()`，且 SubApp 实现了 `RegisterMigrate()` 返回该列表。
 - [ ] 若使用自定义 Provider，其结构体也有 `app` 字段，且已在 `ServiceProviders()` 中注册。
 - [ ] 部署环境下 `conf/`、`storage/` 路径符合预期（basePath/runDir）。
+- [ ] 需要长期保留的配置项都写进了 `Conf()` 模板；模板里没有的键会被启动时删除（旧值在 `conf/.config-backup/`，记录在 `conf/CONFIG_MIGRATION.md`）。
 - [ ] 敏感配置通过环境变量或外部配置管理，未提交到仓库。
 
 ## 完成定义

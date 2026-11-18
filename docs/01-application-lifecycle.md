@@ -45,7 +45,7 @@ owl.NewApp().ConsoleShell(rootCmd)
 
 为避免首次启动时「配置尚未生成就被 `NewConfigure` Walk」导致 `GetConfig` panic，框架采用两阶段：
 
-1. **先 Conf 落盘**：各 Provider 的 `Conf()`（embed 默认 yaml）在文件不存在时写入 `conf/`；已存在则 `ValidateConfigKeys` 把默认配置里缺少的键补进原文件对应位置，已有值不改。补不进去的键只告警。
+1. **先 Conf 落盘/同步**：各 Provider 的 `Conf()`（embed 默认 yaml）是模板。文件不存在时按模板整份写入；已存在则 `ValidateConfigKeys` 做双向同步：补上模板新增的键（含注释）、按模板刷新注释、删掉模板里已移除的键。**磁盘上已配置的值一律保留**。删除前会备份到 `conf/.config-backup/` 并追加记录到 `conf/CONFIG_MIGRATION.md`（无删除时不生成/不改动）。结构冲突的键只告警不改写。
 2. **再 Register**：只向 dig 注册构造函数，不读配置。
 3. **全部（base + 子应用）Conf 写完后**：`initLogger()` → `Invoke(Logger)` 首次触发 `NewConfigure`，一次性加载 `conf/` 下全部文件。
 
