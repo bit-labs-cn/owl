@@ -15,9 +15,28 @@ import (
 // errNotBlockMapping 表示根节点不是可安全插入的块式映射。
 var errNotBlockMapping = errors.New("yaml root is not a block mapping")
 
-// ValidateConfigKeys 把嵌入的默认 YAML 与磁盘上的配置比较。
-// 默认配置里有、磁盘上没有的键，会按默认配置中的相邻键插回原文件，不改已有的值、注释和其余行。
-// 插不进去的键只打印告警。
+// removedKey 记录一个被删除的配置项，用于写进迁移报告。
+type removedKey struct {
+	path  string
+	value string
+}
+
+// syncResult 是一次配置同步的结果，供日志与迁移报告使用。
+type syncResult struct {
+	added      []string     // 从模板补进来的键
+	removed    []removedKey // 模板里已不存在、从磁盘删掉的键
+	synced     []string     // 注释被改写的键
+	conflicted []string     // 结构冲突、需要人工确认的键
+	missing    []string     // 无法安全插入的键
+}
+
+// ValidateConfigKeys 以嵌入的默认 YAML 为模板，同步磁盘上的配置文件：
+//
+//   - 模板里有、磁盘没有的键：连同注释按模板位置插入。
+//   - 两边都有的键：值保留磁盘内容，注释以模板为准。
+//   - 模板里没有、磁盘里有的键：整段删除（含子节点与注释），删前备份并写入迁移报告。
+//
+// 磁盘上已有的值一律不改。同步结果与磁盘内容一致时不写文件。
 func ValidateConfigKeys(providerName, fileName, embeddedContent, confDir string) {
 	diskPath := filepath.Join(confDir, fileName)
 	diskBytes, err := os.ReadFile(diskPath)
@@ -25,68 +44,106 @@ func ValidateConfigKeys(providerName, fileName, embeddedContent, confDir string)
 		return
 	}
 
-	out, added, missing, err := supplementYAML([]byte(embeddedContent), diskBytes)
+	out, res, err := syncYAML([]byte(embeddedContent), diskBytes)
 	if err != nil {
 		reportMissingMap(providerName, fileName, embeddedContent, diskBytes)
 		return
 	}
-	if len(added) > 0 && !bytes.Equal(out, diskBytes) {
-		perm := os.FileMode(0644)
-		if info, statErr := os.Stat(diskPath); statErr == nil {
-			perm = info.Mode().Perm()
-		}
-		if writeErr := os.WriteFile(diskPath, out, perm); writeErr != nil {
-			utils.PrintLnYellow("[配置检查] ", fileName, ": 补充配置失败: ", writeErr.Error())
-			for _, key := range added {
-				reportMissing(providerName, fileName, key)
-			}
-			for _, key := range missing {
-				reportMissing(providerName, fileName, key)
-			}
+
+	if bytes.Equal(out, diskBytes) {
+		reportMissing(providerName, fileName, res.missing)
+		return
+	}
+
+	// 有删除先备份：删除不可逆，留一份原文件便于找回被删的值
+	if len(res.removed) > 0 {
+		backupPath, backupErr := backupConfigFile(confDir, fileName, diskBytes)
+		if backupErr != nil {
+			utils.PrintLnYellow("[配置检查] ", fileName, ": 备份失败，已跳过本次删除: ", backupErr.Error())
+			reportMissing(providerName, fileName, res.missing)
 			return
 		}
-		for _, key := range added {
-			utils.PrintLnYellow("[配置检查] ", fileName, ": 已补充配置项 \"", key, "\" (来自 ", providerName, ")")
+		utils.PrintLnYellow("[配置检查] ", fileName, ": 原文件已备份到 ", backupPath)
+	}
+
+	perm := os.FileMode(0644)
+	if info, statErr := os.Stat(diskPath); statErr == nil {
+		perm = info.Mode().Perm()
+	}
+	if writeErr := os.WriteFile(diskPath, out, perm); writeErr != nil {
+		utils.PrintLnYellow("[配置检查] ", fileName, ": 同步配置失败: ", writeErr.Error())
+		reportMissing(providerName, fileName, res.missing)
+		return
+	}
+
+	for _, key := range res.added {
+		utils.PrintLnYellow("[配置检查] ", fileName, ": 已补充配置项 \"", key, "\" (来自 ", providerName, ")")
+	}
+	for _, key := range res.synced {
+		utils.PrintLnYellow("[配置检查] ", fileName, ": 已按模板更新注释 \"", key, "\" (来自 ", providerName, ")")
+	}
+	for _, item := range res.removed {
+		utils.PrintLnYellow("[配置检查] ", fileName, ": 已删除配置项 \"", item.path, "\" (模板中已移除，原值: ", item.value, ")")
+	}
+	for _, key := range res.conflicted {
+		utils.PrintLnYellow("[配置检查] ", fileName, ": 结构不一致，已保留本机值，请人工确认 \"", key, "\" (来自 ", providerName, ")")
+	}
+	reportMissing(providerName, fileName, res.missing)
+
+	// 只有确实删掉了配置项才写报告；没有删除时不创建、也不改动该文件
+	if len(res.removed) > 0 {
+		if reportErr := appendMigrationReport(confDir, providerName, fileName, res.removed); reportErr != nil {
+			utils.PrintLnYellow("[配置检查] ", fileName, ": 写迁移报告失败: ", reportErr.Error())
+		} else {
+			utils.PrintLnYellow("[配置检查] ", fileName, ": 被删配置项已记录到 CONFIG_MIGRATION.md")
 		}
 	}
+}
+
+func reportMissing(providerName, fileName string, missing []string) {
 	for _, key := range missing {
-		reportMissing(providerName, fileName, key)
+		utils.PrintLnYellow("[配置检查] ", fileName, ": 缺少配置项 \"", key, "\" (来自 ", providerName, ")")
 	}
 }
 
-func reportMissing(providerName, fileName, key string) {
-	utils.PrintLnYellow("[配置检查] ", fileName, ": 缺少配置项 \"", key, "\" (来自 ", providerName, ")")
-}
-
-// supplementYAML 把 embedded 中缺失的键补进 disk 的副本。
-// added 是实际插入的键路径；missing 是没法安全插入的键路径。
+// supplementYAML 保留原有入口：只返回补进来的键与无法插入的键。
+// 语义已扩展为完整同步（含删除与注释同步），供既有测试与调用方复用。
 func supplementYAML(embedded, disk []byte) (out []byte, added, missing []string, err error) {
-	embDoc, err := parseYAMLDoc(embedded)
+	out, res, err := syncYAML(embedded, disk)
 	if err != nil {
 		return nil, nil, nil, err
+	}
+	return out, res.added, res.missing, nil
+}
+
+// syncYAML 以 embedded 为模板同步 disk，返回新内容与同步结果。
+func syncYAML(embedded, disk []byte) ([]byte, syncResult, error) {
+	var res syncResult
+
+	embDoc, err := parseYAMLDoc(embedded)
+	if err != nil {
+		return nil, res, err
 	}
 	diskDoc, err := parseYAMLDoc(disk)
 	if err != nil {
-		return nil, nil, nil, err
+		return nil, res, err
 	}
 	embRoot, ok := blockMappingRoot(embDoc)
 	if !ok {
-		return nil, nil, nil, errNotBlockMapping
+		return nil, res, errNotBlockMapping
 	}
 	diskRoot, ok := blockMappingRoot(diskDoc)
 	if !ok {
-		return nil, nil, nil, errNotBlockMapping
+		return nil, res, errNotBlockMapping
 	}
 
 	lines, _, _ := yamlLines(disk)
-	indent := mappingIndent(diskDoc)
-	var patches []yamlPatch
-	order := 0
-	mergeMissing(lines, diskRoot, embRoot, "", 1, indent, 0, &patches, &added, &missing, &order)
-	if len(patches) == 0 {
-		return disk, added, missing, nil
+	st := &syncState{lines: lines, result: &res}
+	syncMapping(st, diskRoot, embRoot, "", 1, mappingIndent(diskDoc), 0)
+	if len(st.patches) == 0 {
+		return disk, res, nil
 	}
-	return applyPatches(disk, patches), added, missing, nil
+	return applyPatches(disk, st.patches), res, nil
 }
 
 func parseYAMLDoc(src []byte) (*yaml.Node, error) {
@@ -117,22 +174,86 @@ func blockMappingRoot(doc *yaml.Node) (*yaml.Node, bool) {
 	return n, true
 }
 
+// yamlPatch 是对原文行的一段替换。toLine == fromLine-1 表示纯插入。
 type yamlPatch struct {
-	atLine int
-	order  int
-	lines  []string
+	fromLine int // 1-based，含
+	toLine   int // 1-based，含
+	order    int
+	lines    []string
 }
 
-// mergeMissing 按 src 的键顺序把 dest 里没有的键记成补丁。
-// 新键紧挨着默认配置中它前面那个、且磁盘上已经存在的兄弟键；没有这样的兄弟时，插到后面那个已存在兄弟之前。
-func mergeMissing(lines []string, dest, src *yaml.Node, prefix string, column, indent, parentLine int, patches *[]yamlPatch, added, missing *[]string, order *int) {
+type syncState struct {
+	lines   []string
+	patches []yamlPatch
+	order   int
+	result  *syncResult
+}
+
+// syncMapping 同步一层映射：
+// 1. 删掉模板里没有的键；2. 补上模板里有、磁盘没有的键；3. 同步注释并递归子映射。
+func syncMapping(st *syncState, dest, src *yaml.Node, prefix string, column, indent, parentLine int) {
 	if dest == nil || src == nil || dest.Kind != yaml.MappingNode || src.Kind != yaml.MappingNode {
 		return
 	}
 	if dest.Style&yaml.FlowStyle != 0 {
-		*missing = append(*missing, missingInside(dest, src, prefix)...)
+		// 流式映射无法安全改写，只报告缺键
+		st.result.missing = append(st.result.missing, missingInside(dest, src, prefix)...)
 		return
 	}
+
+	removeExtraKeys(st, dest, src, prefix)
+	addMissingKeys(st, dest, src, prefix, column, indent, parentLine)
+	syncExistingKeys(st, dest, src, prefix, indent)
+}
+
+// removeExtraKeys 删除磁盘上模板里已不存在的键（整段，含注释与子节点）。
+func removeExtraKeys(st *syncState, dest, src *yaml.Node, prefix string) {
+	for i := 0; i+1 < len(dest.Content); i += 2 {
+		keyNode := dest.Content[i]
+		if indexOfKey(src, keyNode.Value) >= 0 {
+			continue
+		}
+		keyLine := keyNode.Line
+		if keyLine < 1 || keyLine > len(st.lines) {
+			continue
+		}
+		start := blockStartLine(st.lines, keyLine)
+		end := blockEndLine(st.lines, keyNode, dest.Content[i+1])
+		if end < keyLine {
+			end = keyLine
+		}
+		// 前后都是空行时顺带吃掉后面那行，避免留下连续空行
+		if end < len(st.lines) && strings.TrimSpace(st.lines[end]) == "" &&
+			start > 1 && strings.TrimSpace(st.lines[start-2]) == "" {
+			end++
+		}
+		st.order++
+		st.patches = append(st.patches, yamlPatch{fromLine: start, toLine: end, order: st.order})
+		st.result.removed = append(st.result.removed, removedKey{
+			path:  joinPath(prefix, keyNode.Value),
+			value: describeNode(dest.Content[i+1]),
+		})
+	}
+}
+
+// describeNode 用可读文本描述被删的节点，便于在报告里核对。
+func describeNode(n *yaml.Node) string {
+	if n == nil {
+		return "空值"
+	}
+	switch n.Kind {
+	case yaml.MappingNode, yaml.SequenceNode:
+		return "整个配置段"
+	default:
+		if n.Value == "" {
+			return "空值"
+		}
+		return n.Value
+	}
+}
+
+// addMissingKeys 按模板顺序把磁盘上缺失的键补进去，连同模板里的注释。
+func addMissingKeys(st *syncState, dest, src *yaml.Node, prefix string, column, indent, parentLine int) {
 	for i := 0; i+1 < len(src.Content); i += 2 {
 		keyNode := src.Content[i]
 		valNode := src.Content[i+1]
@@ -140,41 +261,249 @@ func mergeMissing(lines []string, dest, src *yaml.Node, prefix string, column, i
 			continue
 		}
 		path := joinPath(prefix, keyNode.Value)
+		if indexOfKey(dest, keyNode.Value) >= 0 {
+			continue
+		}
+		col := keyColumn(dest, column)
+		text, renderErr := renderKV(keyNode, valNode, col, indent)
+		if renderErr != nil {
+			st.result.missing = append(st.result.missing, path)
+			continue
+		}
+		// renderKV 用 yaml 编码器渲染，键自带的注释已经包含在输出里，不要再拼一次
+		parts := splitSnippet(text)
+		if len(parts) == 0 {
+			st.result.missing = append(st.result.missing, path)
+			continue
+		}
+		at := insertionAt(st.lines, dest, src, i, parentLine)
+		st.order++
+		st.patches = append(st.patches, yamlPatch{fromLine: at, toLine: at - 1, order: st.order, lines: parts})
+		st.result.added = append(st.result.added, path)
+	}
+}
+
+// syncExistingKeys 处理两边都有的键：结构一致时同步注释并递归；结构冲突时保留磁盘值并告警。
+func syncExistingKeys(st *syncState, dest, src *yaml.Node, prefix string, indent int) {
+	for i := 0; i+1 < len(src.Content); i += 2 {
+		keyNode := src.Content[i]
+		valNode := src.Content[i+1]
+		if keyNode.Value == "<<" {
+			continue
+		}
 		di := indexOfKey(dest, keyNode.Value)
 		if di < 0 {
-			text, renderErr := renderKV(keyNode, valNode, keyColumn(dest, column), indent)
-			if renderErr != nil {
-				*missing = append(*missing, path)
-				continue
-			}
-			parts := splitSnippet(text)
-			if len(parts) == 0 {
-				*missing = append(*missing, path)
-				continue
-			}
-			*order++
-			*patches = append(*patches, yamlPatch{
-				atLine: insertionAt(lines, dest, src, i, parentLine),
-				order:  *order,
-				lines:  parts,
-			})
-			*added = append(*added, path)
 			continue
 		}
 		destKey := dest.Content[di]
 		destVal := dest.Content[di+1]
-		if valNode.Kind == yaml.MappingNode && destVal.Kind == yaml.MappingNode && destVal.Style&yaml.FlowStyle == 0 {
-			parentCol := destKey.Column
-			if parentCol < 1 {
-				parentCol = column
-			}
-			mergeMissing(lines, destVal, valNode, path, keyColumn(destVal, parentCol+indent), indent, destKey.Line, patches, added, missing, order)
+		path := joinPath(prefix, keyNode.Value)
+
+		srcIsMap := valNode.Kind == yaml.MappingNode
+		destIsMap := destVal.Kind == yaml.MappingNode
+		if srcIsMap != destIsMap {
+			// 模板要求映射、磁盘是标量（或反过来）：保留本机值，不擅自改结构
+			st.result.conflicted = append(st.result.conflicted, path)
 			continue
 		}
-		if valNode.Kind == yaml.MappingNode {
-			*missing = append(*missing, missingInside(destVal, valNode, path)...)
+
+		syncHeadComment(st, destKey, keyNode, path)
+
+		if srcIsMap {
+			if destVal.Style&yaml.FlowStyle != 0 {
+				st.result.missing = append(st.result.missing, missingInside(destVal, valNode, path)...)
+				continue
+			}
+			parentCol := destKey.Column
+			if parentCol < 1 {
+				parentCol = 1
+			}
+			syncMapping(st, destVal, valNode, path, keyColumn(destVal, parentCol+indent), indent, destKey.Line)
+			continue
+		}
+
+		syncLineComment(st, destKey, valNode, destVal, path)
+	}
+}
+
+// syncHeadComment 让磁盘上键的注释块与模板一致。模板没有注释时删掉磁盘那段。
+func syncHeadComment(st *syncState, destKey, srcKey *yaml.Node, path string) {
+	keyLine := destKey.Line
+	if keyLine < 1 || keyLine > len(st.lines) {
+		return
+	}
+	start, have := diskHeadComment(st.lines, keyLine)
+	want := normalizeCommentText(srcKey.HeadComment)
+	if commentLinesEqual(have, want) {
+		return
+	}
+	rendered := renderHeadComment(nodeIndent(st.lines, destKey), srcKey.HeadComment)
+	st.order++
+	st.patches = append(st.patches, yamlPatch{
+		fromLine: start,
+		toLine:   keyLine - 1,
+		order:    st.order,
+		lines:    rendered,
+	})
+	st.result.synced = append(st.result.synced, path)
+}
+
+// syncLineComment 同步值所在行的行尾注释；只处理单行标量，其余情况不动。
+func syncLineComment(st *syncState, destKey, srcVal, destVal *yaml.Node, path string) {
+	if !isSingleLineScalar(srcVal) || !isSingleLineScalar(destVal) {
+		return
+	}
+	if destKey.Line < 1 || destKey.Line > len(st.lines) || destVal.Line != destKey.Line {
+		return
+	}
+	if srcVal.LineComment == destVal.LineComment {
+		return
+	}
+	line := st.lines[destKey.Line-1]
+	code := splitLineComment(line, destKey.Column)
+	next := code
+	// yaml 解析出的 LineComment 已经带 "#"，直接接在值后面即可
+	if comment := strings.TrimSpace(srcVal.LineComment); comment != "" {
+		if !strings.HasPrefix(comment, "#") {
+			comment = "# " + comment
+		}
+		next = code + " " + comment
+	}
+	if next == strings.TrimRight(line, " \t") {
+		return
+	}
+	st.order++
+	st.patches = append(st.patches, yamlPatch{
+		fromLine: destKey.Line,
+		toLine:   destKey.Line,
+		order:    st.order,
+		lines:    []string{next},
+	})
+	st.result.synced = append(st.result.synced, path)
+}
+
+func isSingleLineScalar(n *yaml.Node) bool {
+	if n == nil || n.Kind != yaml.ScalarNode {
+		return false
+	}
+	return n.Style != yaml.LiteralStyle && n.Style != yaml.FoldedStyle
+}
+
+// diskHeadComment 返回紧邻 keyLine 的注释块起点（1-based）与规范化后的文本。
+func diskHeadComment(lines []string, keyLine int) (int, []string) {
+	start := keyLine
+	for start > 1 {
+		prev := strings.TrimSpace(lines[start-2])
+		if !strings.HasPrefix(prev, "#") {
+			break
+		}
+		start--
+	}
+	if start == keyLine {
+		return keyLine, nil
+	}
+	out := make([]string, 0, keyLine-start)
+	for i := start; i < keyLine; i++ {
+		out = append(out, normalizeCommentLine(lines[i-1]))
+	}
+	return start, out
+}
+
+// normalizeCommentLine 去掉注释行的缩进、井号与一个前导空格，便于与 yaml 解析出的注释比较。
+func normalizeCommentLine(line string) string {
+	line = strings.TrimSpace(line)
+	line = strings.TrimPrefix(line, "#")
+	return strings.TrimPrefix(line, " ")
+}
+
+// normalizeCommentText 把 yaml 节点的注释文本拆成规范化行（去掉井号与前导空格），
+// 便于与磁盘上的注释行做等价比较。
+func normalizeCommentText(text string) []string {
+	text = strings.TrimRight(strings.ReplaceAll(text, "\r\n", "\n"), "\n")
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	out := make([]string, 0, strings.Count(text, "\n")+1)
+	for _, line := range strings.Split(text, "\n") {
+		out = append(out, normalizeCommentLine(line))
+	}
+	return out
+}
+
+func commentLinesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if strings.TrimRight(a[i], " \t") != strings.TrimRight(b[i], " \t") {
+			return false
 		}
 	}
+	return true
+}
+
+// renderHeadComment 把注释文本渲染成带缩进的 # 行。
+// yaml 解析出的 HeadComment 保留了 "#" 前缀；没有前缀时补上，保证输出始终是合法注释。
+func renderHeadComment(indent int, head string) []string {
+	text := strings.TrimRight(strings.ReplaceAll(head, "\r\n", "\n"), "\n")
+	if strings.TrimSpace(text) == "" {
+		return nil
+	}
+	pad := ""
+	if indent > 0 {
+		pad = strings.Repeat(" ", indent)
+	}
+	lines := strings.Split(text, "\n")
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		line = strings.TrimRight(line, " \t")
+		line = strings.TrimLeft(line, " \t")
+		if line == "" {
+			out = append(out, pad+"#")
+			continue
+		}
+		if !strings.HasPrefix(line, "#") {
+			line = "# " + line
+		}
+		out = append(out, pad+line)
+	}
+	return out
+}
+
+// splitLineComment 从 valueColumn 开始扫描，返回去掉行尾注释后的代码部分。
+func splitLineComment(line string, valueColumn int) string {
+	start := valueColumn - 1
+	if start < 0 {
+		start = 0
+	}
+	inSingle, inDouble := false, false
+	for i := start; i < len(line); i++ {
+		c := line[i]
+		switch {
+		case inSingle:
+			if c == '\'' {
+				inSingle = false
+			}
+		case inDouble:
+			if c == '\\' {
+				i++
+			} else if c == '"' {
+				inDouble = false
+			}
+		default:
+			switch c {
+			case '\'':
+				inSingle = true
+			case '"':
+				inDouble = true
+			case '#':
+				if i > 0 && (line[i-1] == ' ' || line[i-1] == '\t') {
+					return strings.TrimRight(line[:i], " \t")
+				}
+			}
+		}
+	}
+	return strings.TrimRight(line, " \t")
 }
 
 // missingInside 列出 dest 里放不进去的 src 键。父键已经存在、但值不是块式映射时用它。
@@ -416,24 +745,31 @@ func splitSnippet(text string) []string {
 
 func applyPatches(content []byte, patches []yamlPatch) []byte {
 	lines, nl, endsWithNL := yamlLines(content)
-	sort.Slice(patches, func(i, j int) bool {
-		if patches[i].atLine != patches[j].atLine {
-			return patches[i].atLine > patches[j].atLine
+	sort.SliceStable(patches, func(i, j int) bool {
+		if patches[i].fromLine != patches[j].fromLine {
+			return patches[i].fromLine > patches[j].fromLine
 		}
 		return patches[i].order > patches[j].order
 	})
 	for _, patch := range patches {
-		idx := patch.atLine - 1
-		if idx < 0 {
-			idx = 0
+		start := patch.fromLine - 1
+		end := patch.toLine
+		if start < 0 {
+			start = 0
 		}
-		if idx > len(lines) {
-			idx = len(lines)
+		if start > len(lines) {
+			start = len(lines)
 		}
-		next := make([]string, 0, len(lines)+len(patch.lines))
-		next = append(next, lines[:idx]...)
+		if end < start {
+			end = start
+		}
+		if end > len(lines) {
+			end = len(lines)
+		}
+		next := make([]string, 0, len(lines)-(end-start)+len(patch.lines))
+		next = append(next, lines[:start]...)
 		next = append(next, patch.lines...)
-		next = append(next, lines[idx:]...)
+		next = append(next, lines[end:]...)
 		lines = next
 	}
 	out := strings.Join(lines, nl)
@@ -577,7 +913,7 @@ func reportMissingMap(providerName, fileName, embeddedContent string, diskBytes 
 		}
 	}
 	for _, key := range filterDeepestOnly(missing) {
-		reportMissing(providerName, fileName, key)
+		reportMissing(providerName, fileName, []string{key})
 	}
 }
 
