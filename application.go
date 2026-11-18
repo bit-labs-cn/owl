@@ -89,8 +89,7 @@ type Application struct {
 	 *
 	 * @var \Illuminate\Support\ServiceProvider[]
 	 */
-	serviceProviders     []foundation.ServiceProvider
-	baseServiceProviders []foundation.ServiceProvider
+	serviceProviders []foundation.ServiceProvider
 
 	/**
 	 * The names of the loaded service providers.
@@ -356,12 +355,6 @@ func (i *Application) shutdownTelemetry() {
 }
 
 func (i *Application) ShowProviders() {
-	i.l.Info("============================核心服务提供者==========================================")
-	for _, provider := range i.baseServiceProviders {
-		providerType := reflect.TypeOf(provider).String()
-		i.l.Info(providerType, provider.Description())
-	}
-
 	i.l.Info("============================已注册服务提供者==========================================")
 	for _, provider := range i.serviceProviders {
 		providerType := reflect.TypeOf(provider).String()
@@ -378,7 +371,12 @@ func (i *Application) ShowSubApps() {
 
 }
 
-// 注册基础服务提供者（只写 Conf + Register，不触发 Configure 加载）
+// registerBaseServiceProviders 收集框架核心 Provider 并入统一列表，同时先落盘它们的默认配置。
+//
+// 这里不调用 registerProviders：核心 Provider 与子应用 Provider 都在 newSubApp 里统一注册一次。
+// 若此处提前注册，newSubApp 再次注册同一批构造函数会撞 dig 的 already provided 直接 panic。
+// 并入同一列表后，Provider.Boot 循环也自然覆盖到核心 Provider（事件总线的发件箱 Relay 就在
+// EventServiceProvider.Boot 里启动，漏掉会让 owl_outbox_events 的事件永远停在待发送）。
 func (i *Application) registerBaseServiceProviders() {
 	var baseProviders = []foundation.ServiceProvider{
 		&conf.ConfServiceProvider{},
@@ -389,9 +387,8 @@ func (i *Application) registerBaseServiceProviders() {
 		&validator.ValidatorServiceProvider{},
 	}
 
-	i.baseServiceProviders = append(i.baseServiceProviders, baseProviders...)
+	i.serviceProviders = append(i.serviceProviders, baseProviders...)
 	i.generateProviderConfigs(baseProviders...)
-	i.registerProviders(baseProviders...)
 }
 
 // generateProviderConfigs 将各 Provider 的 Conf() 默认配置落盘（已存在则补上缺键，不覆盖已有值）
@@ -557,6 +554,8 @@ func (i *Application) newSubApp(subApps ...SubApp) {
 	i.debugStartup("runAutoMigrate", stepStart)
 
 	stepStart = time.Now()
+	// serviceProviders 已包含框架核心 Provider 与各子应用 Provider，统一在这一处 Boot。
+	// 核心 Provider 的 Boot 不能省：EventServiceProvider 在这里启动发件箱 Relay。
 	for _, serviceProvider := range i.serviceProviders {
 		step := fmt.Sprintf("Provider.Boot[%s]", serviceProvider.Description())
 		i.debugStartupBegin(step)

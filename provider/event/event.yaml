@@ -1,0 +1,11 @@
+event:
+  # 驱动类型: rabbitmq, redis, memory
+  # 为空时按可用性自动探测 (rabbitmq > redis > memory)
+  driver: ""
+
+  # 传输目的地标识。留空时按应用标识自动生成，做到「每个应用一条通道」：
+  #   Redis    -> owl:stream:events:<app>
+  #   RabbitMQ -> owl.topic.events:<app>
+  # <app> 取 conf/app.yaml 的 app-name，该值必填（为空启动即报错）。
+  # 同一应用的多实例要共用这个值（集群分摊消费），不同应用必须不同。
+  channel: ""

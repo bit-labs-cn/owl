@@ -1,3 +1,6 @@
+# 应用标识：同时用作事件 Source、消费组前缀，以及默认的 Stream / 交换机名后缀。
+# 事件总线按它做应用隔离，必须为每个部署设置唯一值，不能留空（留空启动会报错）。
+# 例如：bit-labs / owl-device / owl-cms。
 app-name: ""
 app-env: ""
 

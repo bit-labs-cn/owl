@@ -127,13 +127,15 @@ type MonitoringConfig struct {
 
 // RabbitMQClient RabbitMQ 客户端包装器
 type RabbitMQClient struct {
-	conn     *amqp.Connection
-	channels map[string]*amqp.Channel
-	options  *Options
-	ctx      context.Context
-	cancel   context.CancelFunc
-	mutex    sync.RWMutex
-	l        log.Logger
+	conn         *amqp.Connection
+	channels     map[string]*amqp.Channel
+	options      *Options
+	ctx          context.Context
+	cancel       context.CancelFunc
+	mutex        sync.RWMutex
+	publishMu    sync.Mutex
+	confirmChans map[string]chan amqp.Confirmation
+	l            log.Logger
 }
 
 // NewRabbitMQ 初始化 RabbitMQ 客户端
@@ -145,11 +147,12 @@ func NewRabbitMQ(opt *Options, l log.Logger) *RabbitMQClient {
 	ctx, cancel := context.WithCancel(context.Background())
 
 	client := &RabbitMQClient{
-		channels: make(map[string]*amqp.Channel),
-		options:  opt,
-		ctx:      ctx,
-		cancel:   cancel,
-		l:        l,
+		channels:     make(map[string]*amqp.Channel),
+		options:      opt,
+		ctx:          ctx,
+		cancel:       cancel,
+		confirmChans: make(map[string]chan amqp.Confirmation),
+		l:            l,
 	}
 
 	return client
@@ -192,6 +195,10 @@ func (r *RabbitMQClient) Connect() error {
 	if err != nil {
 		return fmt.Errorf("failed to connect to RabbitMQ: %w", err)
 	}
+	r.mutex.Lock()
+	r.channels = make(map[string]*amqp.Channel)
+	r.confirmChans = make(map[string]chan amqp.Confirmation)
+	r.mutex.Unlock()
 
 	// 监听连接关闭事件
 	go r.handleConnectionClose()
@@ -229,7 +236,10 @@ func (r *RabbitMQClient) GetChannel(name string) (*amqp.Channel, error) {
 	r.mutex.Lock()
 	defer r.mutex.Unlock()
 
-	if ch, exists := r.channels[name]; exists && r.IsConnected() {
+	if !r.IsConnected() {
+		return nil, fmt.Errorf("rabbitmq is not connected")
+	}
+	if ch, exists := r.channels[name]; exists {
 		return ch, nil
 	}
 
@@ -287,6 +297,20 @@ func (r *RabbitMQClient) DeclareQueue(name string) (amqp.Queue, error) {
 	)
 }
 
+// DeclarePriorityQueue declares a durable queue capable of ordering messages by priority.
+func (r *RabbitMQClient) DeclarePriorityQueue(name string, maxPriority int) (amqp.Queue, error) {
+	ch, err := r.GetChannel("queue:" + name)
+	if err != nil {
+		return amqp.Queue{}, err
+	}
+	args := make(amqp.Table, len(r.options.Queue.Args)+1)
+	for key, value := range r.options.Queue.Args {
+		args[key] = value
+	}
+	args["x-max-priority"] = int32(maxPriority)
+	return ch.QueueDeclare(name, r.options.Queue.Durable, r.options.Queue.AutoDelete, r.options.Queue.Exclusive, r.options.Queue.NoWait, args)
+}
+
 // BindQueue 绑定队列到交换机
 func (r *RabbitMQClient) BindQueue(queueName, routingKey, exchangeName string) error {
 	ch, err := r.GetChannel("bind")
@@ -305,18 +329,23 @@ func (r *RabbitMQClient) BindQueue(queueName, routingKey, exchangeName string) e
 
 // Publish 发布消息。不携带链路上下文。
 func (r *RabbitMQClient) Publish(exchange, routingKey string, body []byte) error {
-	return r.publish(context.Background(), exchange, routingKey, body, false)
+	return r.publish(context.Background(), exchange, routingKey, body, false, 0)
 }
 
 // PublishContext 发布消息。ctx 中已有 span 时创建 producer span，并把 traceparent 写入 AMQP header。
 func (r *RabbitMQClient) PublishContext(ctx context.Context, exchange, routingKey string, body []byte) error {
+	return r.PublishContextPriority(ctx, exchange, routingKey, body, 0)
+}
+
+// PublishContextPriority publishes a message with an AMQP queue priority.
+func (r *RabbitMQClient) PublishContextPriority(ctx context.Context, exchange, routingKey string, body []byte, priority uint8) error {
 	if ctx == nil {
 		ctx = context.Background()
 	}
-	return r.publish(ctx, exchange, routingKey, body, true)
+	return r.publish(ctx, exchange, routingKey, body, true, priority)
 }
 
-func (r *RabbitMQClient) publish(ctx context.Context, exchange, routingKey string, body []byte, traced bool) (err error) {
+func (r *RabbitMQClient) publish(ctx context.Context, exchange, routingKey string, body []byte, traced bool, priority uint8) (err error) {
 	var span trace.Span
 	if traced && trace.SpanFromContext(ctx).SpanContext().IsValid() {
 		dest := exchange
@@ -339,8 +368,16 @@ func (r *RabbitMQClient) publish(ctx context.Context, exchange, routingKey strin
 	}
 
 	if r.options.Producer.ConfirmMode {
+		r.publishMu.Lock()
+		defer r.publishMu.Unlock()
 		if err = ch.Confirm(false); err != nil {
 			return fmt.Errorf("failed to put channel in confirm mode: %w", err)
+		}
+		confirm, ok := r.confirmChans["publish"]
+		if !ok {
+			confirm = make(chan amqp.Confirmation, 1)
+			ch.NotifyPublish(confirm)
+			r.confirmChans["publish"] = confirm
 		}
 	}
 
@@ -351,6 +388,9 @@ func (r *RabbitMQClient) publish(ctx context.Context, exchange, routingKey strin
 		Priority:        r.options.Message.Priority,
 		Timestamp:       time.Now(),
 		Body:            body,
+	}
+	if priority > publishing.Priority {
+		publishing.Priority = priority
 	}
 
 	if r.options.Message.Expiration != "" {
@@ -372,15 +412,14 @@ func (r *RabbitMQClient) publish(ctx context.Context, exchange, routingKey strin
 	}
 
 	if r.options.Producer.ConfirmMode {
-		if confirmed := ch.NotifyPublish(make(chan amqp.Confirmation, 1)); confirmed != nil {
-			select {
-			case confirm := <-confirmed:
-				if !confirm.Ack {
-					return fmt.Errorf("message was not confirmed by server")
-				}
-			case <-time.After(time.Duration(r.options.Producer.Timeout) * time.Second):
-				return fmt.Errorf("publish confirmation timeout")
+		confirm := r.confirmChans["publish"]
+		select {
+		case result, ok := <-confirm:
+			if !ok || !result.Ack {
+				return fmt.Errorf("message was not confirmed by server")
 			}
+		case <-time.After(time.Duration(r.options.Producer.Timeout) * time.Second):
+			return fmt.Errorf("publish confirmation timeout")
 		}
 	}
 
@@ -425,6 +464,55 @@ func (r *RabbitMQClient) Consume(queueName string, handler func(context.Context,
 	}()
 
 	return nil
+}
+
+// ConsumePriority consumes high-priority deliveries before normal deliveries.
+func (r *RabbitMQClient) ConsumePriority(highQueue, normalQueue string, handler func(context.Context, amqp.Delivery)) error {
+	if handler == nil {
+		return fmt.Errorf("rabbitmq consume: nil handler")
+	}
+	high, err := r.consumeChannel("consume-high", highQueue)
+	if err != nil {
+		return err
+	}
+	normal, err := r.consumeChannel("consume-normal", normalQueue)
+	if err != nil {
+		return err
+	}
+	go func() {
+		for {
+			select {
+			case <-r.ctx.Done():
+				return
+			case msg, ok := <-high:
+				if ok {
+					r.deliver(highQueue, msg, handler)
+				}
+			default:
+				select {
+				case <-r.ctx.Done():
+					return
+				case msg, ok := <-high:
+					if ok {
+						r.deliver(highQueue, msg, handler)
+					}
+				case msg, ok := <-normal:
+					if ok {
+						r.deliver(normalQueue, msg, handler)
+					}
+				}
+			}
+		}
+	}()
+	return nil
+}
+
+func (r *RabbitMQClient) consumeChannel(name, queueName string) (<-chan amqp.Delivery, error) {
+	ch, err := r.GetChannel(name)
+	if err != nil {
+		return nil, err
+	}
+	return ch.Consume(queueName, r.options.Consumer.Tag, r.options.Consumer.AutoAck, r.options.Consumer.Exclusive, false, r.options.Consumer.NoWait, nil)
 }
 
 func (r *RabbitMQClient) deliver(queueName string, msg amqp.Delivery, handler func(context.Context, amqp.Delivery)) {
