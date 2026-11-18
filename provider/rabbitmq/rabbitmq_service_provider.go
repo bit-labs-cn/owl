@@ -3,11 +3,9 @@ package rabbitmq
 import (
 	_ "embed"
 
+	"bit-labs.cn/owl/contract/foundation"
 	"bit-labs.cn/owl/contract/log"
 	"bit-labs.cn/owl/provider/conf"
-
-	"bit-labs.cn/owl"
-	"bit-labs.cn/owl/contract/foundation"
 )
 
 var _ foundation.ServiceProvider = (*RabbitMQServiceProvider)(nil)
@@ -24,7 +22,9 @@ func (r *RabbitMQServiceProvider) Register() {
 	r.app.Register(func(c *conf.Configure, l log.Logger) *RabbitMQClient {
 		var opt Options
 		err := c.GetConfig("rabbitmq", &opt)
-		owl.PanicIf(err)
+		if err != nil {
+			panic(err)
+		}
 
 		return NewRabbitMQ(&opt, l)
 	})

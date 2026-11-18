@@ -12,7 +12,6 @@ import (
 	"bit-labs.cn/owl/contract/foundation"
 	"bit-labs.cn/owl/contract/log"
 	"bit-labs.cn/owl/utils"
-	"github.com/asaskevich/EventBus"
 	"github.com/fsnotify/fsnotify"
 	"github.com/joho/godotenv"
 	jsoniter "github.com/json-iterator/go"
@@ -22,14 +21,14 @@ import (
 var configErrorLinePattern = regexp.MustCompile(`(?i)\bline\s+(\d+)\b`)
 
 type Configure struct {
-	confDir        string
-	cfgFileNameMap map[string]map[string]any // fileName => map[string]any
-	app            foundation.Application
-	eventBus       EventBus.Bus
-	l              log.Logger
+	confDir         string
+	cfgFileNameMap  map[string]map[string]any // fileName => map[string]any
+	app             foundation.Application
+	changeListeners []func(fsnotify.Event)
+	l               log.Logger
 }
 
-func NewConfigure(app foundation.Application, bus EventBus.Bus) *Configure {
+func NewConfigure(app foundation.Application) *Configure {
 
 	confDir := app.GetConfigPath()
 
@@ -38,7 +37,6 @@ func NewConfigure(app foundation.Application, bus EventBus.Bus) *Configure {
 	manager := Configure{
 		confDir:        confDir,
 		cfgFileNameMap: make(map[string]map[string]any),
-		eventBus:       bus,
 		app:            app,
 	}
 
@@ -175,9 +173,16 @@ func (i *Configure) load(fileName, cfgType string, c any) (string, *viper.Viper)
 	v.WatchConfig()
 	// Register a callback function to handle the changes
 	v.OnConfigChange(func(e fsnotify.Event) {
-		i.eventBus.Publish(ConfigChangeEvent, e)
+		for _, listener := range i.changeListeners {
+			listener(e)
+		}
 	})
 	return confFilePath, v
+}
+
+// OnConfigChange 注册配置变更监听回调
+func (i *Configure) OnConfigChange(listener func(fsnotify.Event)) {
+	i.changeListeners = append(i.changeListeners, listener)
 }
 
 func formatConfigFileError(action, path string, err error) error {

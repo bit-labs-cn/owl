@@ -6,7 +6,6 @@ replace github.com/gammazero/toposort => github.com/gammazero/toposort v0.1.1
 
 require (
 	github.com/ClickHouse/clickhouse-go/v2 v2.45.0
-	github.com/asaskevich/EventBus v0.0.0-20200907212545-49d423059eef
 	github.com/aws/aws-sdk-go v1.55.8
 	github.com/casbin/casbin/v3 v3.8.1
 	github.com/casbin/gorm-adapter/v3 v3.41.0
