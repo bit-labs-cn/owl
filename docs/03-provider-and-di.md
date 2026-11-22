@@ -30,10 +30,10 @@ Provider 结构体同样需要 `app foundation.Application` 字段，框架会�
 
 所有 SubApp 与 Provider 的 `Register()` 和子应用的 `RegisterRouters()`、`RegisterMenus()`、`Bootstrap()` 执行完后，再统一执行每个 Provider 的 `Boot()`。适合做依赖已就绪的收尾初始化。
 
-框架核心 Provider（`conf` / `log` / `otel` / `event` / `appconf` / `validator`）与子应用 Provider **放在同一个 `serviceProviders` 列表**里：
+框架核心 Provider（`conf` / `log` / `otel` / `event` / `scheduler` / `appconf` / `validator`）与子应用 Provider **放在同一个 `serviceProviders` 列表**里：
 
 - 收集（`NewApp` 阶段的 `registerBaseServiceProviders`）与注册（`newSubApp` 的 `registerProviders`）分开。核心 Provider **只收集、不提前注册**，否则与 `newSubApp` 的统一注册重复，dig 对同一类型返回 `already provided`，被 `Register` 降级成一条 WARN 后丢弃。
-- `Boot` 只在这一处循环，列表天然覆盖核心 Provider。**核心 Provider 的 `Boot` 不能省**：`EventServiceProvider.Boot` 负责启动发件箱 Relay，漏掉会让 `owl_outbox_events` 的事件永远停在待发送。
+- `Boot` 只在这一处循环，列表天然覆盖核心 Provider。**核心 Provider 的 `Boot` 不能省**：`EventServiceProvider.Boot` 负责启动发件箱 Relay，`SchedulerServiceProvider.Boot` 负责同步内置定时任务并启动调度循环；漏掉会让 `owl_outbox_events` 的事件永远停在待发送，或让定时任务不再执行。
 
 ## Binds() 组织方式
 

@@ -11,6 +11,7 @@ import (
 
 	"bit-labs.cn/owl/internal/utils"
 	"bit-labs.cn/owl/provider/event"
+	"bit-labs.cn/owl/provider/scheduler"
 	"golang.org/x/sync/errgroup"
 	"gorm.io/gorm"
 )
@@ -37,6 +38,8 @@ func (i *Application) runAutoMigrate(gdb *gorm.DB) error {
 	models := make([]any, 0)
 	// 框架核心可靠事件发件箱与收件箱表（自动静默迁移，业务子系统零配置零编写）
 	models = append(models, &event.OutboxEvent{}, &event.InboxEvent{})
+	// 定时任务引擎的任务定义与执行记录（同样由框架统一迁移）
+	models = append(models, &scheduler.Job{}, &scheduler.Run{})
 	for _, app := range i.subApps {
 		models = append(models, app.RegisterMigrate()...)
 	}

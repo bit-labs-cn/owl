@@ -34,6 +34,7 @@ require (
 	github.com/pkg/sftp v1.13.10
 	github.com/qiniu/go-sdk/v7 v7.26.6
 	github.com/redis/go-redis/v9 v9.18.0
+	github.com/robfig/cron/v3 v3.0.1
 	github.com/shopspring/decimal v1.4.0
 	github.com/spf13/cast v1.10.0
 	github.com/spf13/cobra v1.10.2

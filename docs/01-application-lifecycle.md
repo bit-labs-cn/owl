@@ -70,8 +70,9 @@ owl.NewApp().ConsoleShell(rootCmd)
 5. **首次加载 Configure**  
    `initLogger()`：解析 Logger 并触发 `NewConfigure` 加载 conf（此时 base 与子应用配置均已落盘）。
 
-6. **收集系统配置**  
-   `collectConfigs()`：注入 `*setting.Registry`，对实现了 `setting.Registrar` 的子应用调用 `RegisterConfigs()`。Web 与命令行都会执行，且在注册路由之前。没有实现该接口的子应用跳过。
+6. **收集系统配置、内置任务与动作**  
+   `collectConfigs()`：注入 `*setting.Registry`，对实现了 `setting.Registrar` 的子应用调用 `RegisterConfigs()`。Web 与命令行都会执行，且在注册路由之前。没有实现该接口的子应用跳过。  
+   `collectJobs()`：注入 `*scheduler.Registry`，对实现了 `scheduler.Registrar` / `ActionRegistrar` 的子应用调用 `RegisterJobs()` / `RegisterActions()`。**必须排在 `collectConfigs` 之后**：这两个方法通常用 `app.Invoke` 取服务，而服务（如 `SettingService`）可能依赖 `*setting.Registry`，提前收集会因依赖缺失 panic。Registry 只登记，真正的排期在调度 Provider `Boot` 时开始。
 
 7. **按模式执行子应用**  
    - **非命令行**：先对每个 SubApp 依次 `RegisterRouters()`、收集 `RegisterMenus()`，再 `AddMenu(i.menus...)`，最后对每个 SubApp 执行 `Bootstrap()`。

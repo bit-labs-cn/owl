@@ -15,11 +15,13 @@ import (
 
 	"bit-labs.cn/owl/contract/foundation"
 	logContract "bit-labs.cn/owl/contract/log"
+	schedulerContract "bit-labs.cn/owl/contract/scheduler"
 	"bit-labs.cn/owl/provider/conf"
 	"bit-labs.cn/owl/provider/event"
 	"bit-labs.cn/owl/provider/log"
 	"bit-labs.cn/owl/provider/otel"
 	"bit-labs.cn/owl/provider/router"
+	"bit-labs.cn/owl/provider/scheduler"
 	"bit-labs.cn/owl/provider/setting"
 	"bit-labs.cn/owl/utils"
 	"github.com/spf13/cobra"
@@ -204,6 +206,13 @@ func (i *Application) IsDownForMaintenance() bool {
 	panic("implement me")
 }
 
+// IsRunningInConsole 报告当前是否以命令行方式启动。
+//
+// 定时任务这类后台常驻能力据此判断是否启动：命令行执行一次子命令后不应留下调度循环。
+func (i *Application) IsRunningInConsole() bool {
+	return i.isRunningInConsole
+}
+
 func (i *Application) Register(providers ...any) {
 	for _, p := range providers {
 		err := i.Provide(p)
@@ -383,6 +392,7 @@ func (i *Application) registerBaseServiceProviders() {
 		&log.LogServiceProvider{},
 		&otel.TraceServiceProvider{},
 		&event.EventServiceProvider{},
+		&scheduler.SchedulerServiceProvider{},
 		&appconf.AppConfigServiceProvider{},
 		&validator.ValidatorServiceProvider{},
 	}
@@ -438,6 +448,32 @@ func (i *Application) collectConfigs() {
 	}
 }
 
+// collectJobs 收集各子系统在代码里登记的内置定时任务与可调用方法。
+//
+// 必须在 registerProviders 和 collectConfigs 之后执行：RegisterJobs / RegisterActions
+// 通常要通过 app.Invoke 取到服务实例，早于依赖注册会直接失败；这些服务又可能依赖
+// collectConfigs 里提供的 *setting.Registry，早于收集配置同样解析不出来。
+// Registry 只登记、不执行，真正的排期在调度引擎 Boot 时开始。
+func (i *Application) collectJobs() {
+	registry := schedulerContract.NewRegistry()
+	PanicIf(i.Provide(func() *schedulerContract.Registry { return registry }))
+	for _, app := range i.subApps {
+		registrar, ok := app.(schedulerContract.Registrar)
+		if !ok {
+			continue
+		}
+		PanicIf(registry.Add(app.Name(), registrar.RegisterJobs()...))
+	}
+	// 可调用方法同样在这里收集：管理端据此渲染动作目录，自定义任务通过它编排动作。
+	for _, app := range i.subApps {
+		registrar, ok := app.(schedulerContract.ActionRegistrar)
+		if !ok {
+			continue
+		}
+		PanicIf(registry.AddActions(app.Name(), registrar.RegisterActions()...))
+	}
+}
+
 func (i *Application) initTelemetry() {
 	err := i.Invoke(func(*otel.Provider) {})
 	PanicIf(err)
@@ -484,6 +520,12 @@ func (i *Application) newSubApp(subApps ...SubApp) {
 	stepStart = time.Now()
 	i.collectConfigs()
 	i.debugStartup("collectConfigs", stepStart)
+
+	// collectJobs 里的 RegisterJobs / RegisterActions 会解析服务实例，必须排在配置收集之后：
+	// 像 SettingService 依赖的 *setting.Registry 就是在 collectConfigs 里提供的。
+	stepStart = time.Now()
+	i.collectJobs()
+	i.debugStartup("collectJobs", stepStart)
 
 	// 判断是否是命令行模式，非命令行模式注册路由和添加菜单
 	if i.isRunningInConsole {

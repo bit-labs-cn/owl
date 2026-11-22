@@ -17,6 +17,7 @@
 | 6   | [06-pitfalls-checklist.md](06-pitfalls-checklist.md)                 | 常见坑与自检清单               |
 | 7   | [07-minimal-subapp-template.md](07-minimal-subapp-template.md)       | 可直接复制的最小子系统样板          |
 | 8   | [08-startup-and-verification.md](08-startup-and-verification.md)     | 启动、建表、路由与接口验证闭环        |
+| 9   | [09-scheduler.md](09-scheduler.md)                                   | 定时任务：子系统登记、执行模型与配置   |
 
 
 ## 术语表

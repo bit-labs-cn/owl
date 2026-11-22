@@ -45,6 +45,9 @@ type Application interface {
 	// Determine if the application has been bootstrapped before.
 	HasBeenBootstrapped() bool
 
+	// IsRunningInConsole 报告当前是否以命令行方式启动（ConsoleShell）。
+	IsRunningInConsole() bool
+
 	// Set the current application locale.
 	SetLocale(locale string)
 
