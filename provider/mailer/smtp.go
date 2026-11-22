@@ -5,8 +5,10 @@ import (
 	"context"
 	"crypto/tls"
 	"fmt"
+	"io"
 	"mime"
 	"mime/multipart"
+	"mime/quotedprintable"
 	"net"
 	"net/smtp"
 	"strings"
@@ -120,6 +122,12 @@ func (d *SMTPDriver) sendWithTLS(addr string, auth smtp.Auth, from string, to []
 	return client.Quit()
 }
 
+// contentTransferEncoding 是正文的传输编码。
+//
+// 必须用 quoted-printable：HTML 正文通常是一整行，8bit 直投会超过 RFC 5321 规定的
+// 998 字节行长上限，服务端会直接回 500 "Line too long"。quoted-printable 按 76 字符断行。
+const contentTransferEncoding = "quoted-printable"
+
 func buildMessageBody(cfg SMTPConfig, from string, msg *mailerContract.Message) ([]byte, error) {
 	fromName := strings.TrimSpace(msg.FromName)
 	if fromName == "" {
@@ -144,12 +152,16 @@ func buildMessageBody(cfg SMTPConfig, from string, msg *mailerContract.Message) 
 	}
 	if msg.HTML != "" {
 		buf.WriteString("Content-Type: text/html; charset=UTF-8\r\n")
-		buf.WriteString("Content-Transfer-Encoding: 8bit\r\n\r\n")
-		buf.WriteString(msg.HTML)
+		buf.WriteString("Content-Transfer-Encoding: " + contentTransferEncoding + "\r\n\r\n")
+		if err := writeQuotedPrintable(&buf, msg.HTML); err != nil {
+			return nil, err
+		}
 	} else {
 		buf.WriteString("Content-Type: text/plain; charset=UTF-8\r\n")
-		buf.WriteString("Content-Transfer-Encoding: 8bit\r\n\r\n")
-		buf.WriteString(msg.Body)
+		buf.WriteString("Content-Transfer-Encoding: " + contentTransferEncoding + "\r\n\r\n")
+		if err := writeQuotedPrintable(&buf, msg.Body); err != nil {
+			return nil, err
+		}
 	}
 	buf.WriteString("\r\n")
 	return buf.Bytes(), nil
@@ -161,23 +173,25 @@ func writeMultipart(buf *bytes.Buffer, msg *mailerContract.Message) ([]byte, err
 
 	if msg.Body != "" {
 		part, err := writer.CreatePart(map[string][]string{
-			"Content-Type": {"text/plain; charset=UTF-8"},
+			"Content-Type":              {"text/plain; charset=UTF-8"},
+			"Content-Transfer-Encoding": {contentTransferEncoding},
 		})
 		if err != nil {
 			return nil, err
 		}
-		if _, err = part.Write([]byte(msg.Body)); err != nil {
+		if err = writeQuotedPrintable(part, msg.Body); err != nil {
 			return nil, err
 		}
 	}
 
 	part, err := writer.CreatePart(map[string][]string{
-		"Content-Type": {"text/html; charset=UTF-8"},
+		"Content-Type":              {"text/html; charset=UTF-8"},
+		"Content-Transfer-Encoding": {contentTransferEncoding},
 	})
 	if err != nil {
 		return nil, err
 	}
-	if _, err = part.Write([]byte(msg.HTML)); err != nil {
+	if err = writeQuotedPrintable(part, msg.HTML); err != nil {
 		return nil, err
 	}
 	if err = writer.Close(); err != nil {
@@ -189,4 +203,13 @@ func writeMultipart(buf *bytes.Buffer, msg *mailerContract.Message) ([]byte, err
 	buf.Write(parts.Bytes())
 	buf.WriteString("\r\n")
 	return buf.Bytes(), nil
+}
+
+// writeQuotedPrintable 按 quoted-printable 编码写入，保证每行不超过 76 字符。
+func writeQuotedPrintable(w io.Writer, content string) error {
+	qp := quotedprintable.NewWriter(w)
+	if _, err := qp.Write([]byte(content)); err != nil {
+		return err
+	}
+	return qp.Close()
 }
