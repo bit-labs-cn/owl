@@ -154,7 +154,8 @@ type Application struct {
 	menuManager *router.MenuRepository
 	subApps     []SubApp
 	commands    []*cobra.Command
-	menus       []*router.Menu
+	menus           []*router.Menu
+	bootedProviders map[reflect.Type]bool
 
 	l logContract.Logger
 }
@@ -595,22 +596,38 @@ func (i *Application) newSubApp(subApps ...SubApp) {
 	}
 	i.debugStartup("runAutoMigrate", stepStart)
 
-	stepStart = time.Now()
-	// serviceProviders 已包含框架核心 Provider 与各子应用 Provider，统一在这一处 Boot。
-	// 核心 Provider 的 Boot 不能省：EventServiceProvider 在这里启动发件箱 Relay。
-	for _, serviceProvider := range i.serviceProviders {
-		step := fmt.Sprintf("Provider.Boot[%s]", serviceProvider.Description())
-		i.debugStartupBegin(step)
-		bootStart := time.Now()
-		serviceProvider.Boot()
-		i.debugStartup(step, bootStart)
-	}
-	i.debugStartup("Provider.Boot(all)", stepStart)
+	i.bootProviders()
 
 	// 显示信息
 	i.ShowProviders()
 	i.ShowSubApps()
 	i.debugStartup("newSubApp(total)", totalStart)
+}
+
+// bootProviders 统一启动已收集的 ServiceProvider，并按具体类型去重，避免重复调用 Boot。
+func (i *Application) bootProviders() {
+	if i.bootedProviders == nil {
+		i.bootedProviders = make(map[reflect.Type]bool)
+	}
+	stepStart := time.Now()
+	// serviceProviders 已包含框架核心 Provider 与各子应用 Provider，统一在这一处 Boot。
+	// 核心 Provider 的 Boot 不能省：EventServiceProvider 在这里启动发件箱 Relay。
+	for _, serviceProvider := range i.serviceProviders {
+		if serviceProvider == nil {
+			continue
+		}
+		providerType := reflect.TypeOf(serviceProvider)
+		if i.bootedProviders[providerType] {
+			continue
+		}
+		step := fmt.Sprintf("Provider.Boot[%s]", serviceProvider.Description())
+		i.debugStartupBegin(step)
+		bootStart := time.Now()
+		serviceProvider.Boot()
+		i.bootedProviders[providerType] = true
+		i.debugStartup(step, bootStart)
+	}
+	i.debugStartup("Provider.Boot(all)", stepStart)
 }
 
 // debugStartupBegin 标记启动步骤开始（卡住时看最后一条 begin 即可定位）。

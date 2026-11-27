@@ -3,8 +3,10 @@ package owl
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"testing"
 
+	"bit-labs.cn/owl/contract/foundation"
 	"bit-labs.cn/owl/provider/conf"
 	"bit-labs.cn/owl/provider/event"
 	"go.uber.org/dig"
@@ -55,5 +57,69 @@ func TestBaseProvidersNotRegisteredEarly(t *testing.T) {
 	// 已注册过 *conf.Configure 时，这次 Provide 会返回 already provided
 	if err := app.Provide(func() *conf.Configure { return nil }); err != nil {
 		t.Fatalf("核心 Provider 被提前注册了: %v", err)
+	}
+}
+
+type stubCountingProvider struct {
+	boots   *int
+	onBoot  func()
+	descStr string
+}
+
+func (s *stubCountingProvider) Register()               {}
+func (s *stubCountingProvider) Conf() map[string]string { return nil }
+func (s *stubCountingProvider) Description() string     { return s.descStr }
+func (s *stubCountingProvider) Boot() {
+	if s.boots != nil {
+		*s.boots++
+	}
+	if s.onBoot != nil {
+		s.onBoot()
+	}
+}
+
+// TestBootProvidersDeduplicatesSameTypeAndInstance 验证同实例及同类型多实例 Provider 仅 Boot 一次。
+func TestBootProvidersDeduplicatesSameTypeAndInstance(t *testing.T) {
+	app := newTestApplication(t)
+	var count int
+	p1 := &stubCountingProvider{boots: &count, descStr: "stub-1"}
+	p2 := &stubCountingProvider{boots: &count, descStr: "stub-2"}
+
+	app.serviceProviders = []foundation.ServiceProvider{nil, p1, p1, p2}
+	app.bootProviders()
+	app.bootProviders()
+
+	if count != 1 {
+		t.Fatalf("expected Boot to be called once, got %d", count)
+	}
+	if !app.bootedProviders[reflect.TypeOf(p1)] {
+		t.Fatal("expected stubCountingProvider type to be marked as booted")
+	}
+}
+
+// TestBootProvidersDoesNotMarkBootedOnPanic 验证 Boot 发生 panic 时不会误标记为已启动。
+func TestBootProvidersDoesNotMarkBootedOnPanic(t *testing.T) {
+	app := newTestApplication(t)
+	var count int
+	p := &stubCountingProvider{
+		boots:   &count,
+		descStr: "panic-stub",
+		onBoot: func() {
+			panic("boom")
+		},
+	}
+	app.serviceProviders = []foundation.ServiceProvider{p}
+
+	func() {
+		defer func() {
+			if recover() == nil {
+				t.Fatal("expected panic from Boot")
+			}
+		}()
+		app.bootProviders()
+	}()
+
+	if app.bootedProviders[reflect.TypeOf(p)] {
+		t.Fatal("expected provider not to be marked booted after panic")
 	}
 }
